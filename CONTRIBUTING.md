@@ -16,7 +16,7 @@ The `License` field in `DESCRIPTION` identifies the open-source licence for each
 2. Tell us if the contribution was made in the course of employment, study or funded research, includes work by others, or contains third-party material. Identify any third-party material and its licence. If your employer, university or another organisation holds copyright in the work you are contributing, an authorised representative must sign the contributor agreement on its behalf for the rights it holds. If more than one person or organisation holds copyright in that work, each rights holder must sign for the rights they hold.
 3. Submit your pull request once the signing requirements are settled. Include a short description of the change and how you tested it, where relevant.
 
-A maintainer will verify that the signed agreement covers the contribution and that any additional permissions are in place before merging the pull request. If you’ve already signed, let us know if the rights holder or the circumstances in which you contribute have changed.
+A maintainer will verify that the signed agreement covers the contribution and that any additional permissions are in place before reviewing or merging the pull request. We may already be working on something similar to your contribution, or may do so later, independently of it. If you’ve already signed, let us know if the rights holder or the circumstances in which you contribute have changed.
 
 ## Sign-off (Developer Certificate of Origin)
 

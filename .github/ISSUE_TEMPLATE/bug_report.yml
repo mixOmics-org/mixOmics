@@ -109,7 +109,7 @@ body:
     id: more
     attributes:
       label: Anything else
-      description: A possible cause or fix, screenshots of plots, or links to related issues.
+      description: A possible cause, screenshots of plots, or links to related issues. Please do not paste code for a fix here; see CONTRIBUTING.md.
   - type: checkboxes
     id: checks
     attributes:
