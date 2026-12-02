@@ -1,0 +1,5 @@
+# Newest R version (major.minor) with macOS binaries for Bioconductor devel.
+# When Bioconductor devel requires an unreleased R, R-CMD-check.yml runs macOS
+# on Bioconductor devel only if it matches this version (otherwise release).
+# Updated automatically via PR by macos-binaries.yml once binaries and checks pass.
+4.6
