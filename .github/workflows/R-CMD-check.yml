@@ -56,6 +56,8 @@ jobs:
     outputs:
       r: ${{ steps.setup.outputs.r }}
       bioc: ${{ steps.setup.outputs.bioc }}
+      macos_r: ${{ steps.setup.outputs.macos_r }}
+      macos_bioc: ${{ steps.setup.outputs.macos_bioc }}
       dockerise: ${{ steps.setup.outputs.dockerise }}
       docker_tag: ${{ steps.setup.outputs.docker_tag }}
     steps:
@@ -64,6 +66,11 @@ jobs:
         # checks below rely on both properties
         run: |
           echo "GITHUB_REF_SLUG=$(echo "${GITHUB_REF_NAME}" | tr '[:upper:]' '[:lower:]' | tr '/' '-')" >> "${GITHUB_ENV}"
+      - name: Check out the macOS binaries file ⬇️
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/macos-binaries-r-version
+          sparse-checkout-cone-mode: false
       - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
       - name: Get R/Bioc versions
         id: setup
@@ -84,6 +91,25 @@ jobs:
           fi
           echo "r=$r" >> $GITHUB_OUTPUT
           echo "bioc=$bioc" >> $GITHUB_OUTPUT
+
+          ## macOS
+          # While Bioc devel needs an unreleased R, macOS runs on it only if
+          # .github/macos-binaries-r-version names that R version, and on the
+          # Bioc release otherwise (macos-binaries.yml updates the file)
+          macos_r="$r"
+          macos_bioc="$bioc"
+          if [[ "$r" == "devel" ]]
+          then
+            r_bioc_devel=$(Rscript -e "vm=BiocManager:::.version_map(); cat(as.character(vm[vm\$BiocStatus == 'devel',]\$R))")
+            r_macos_binaries=$(sed 's/#.*//' .github/macos-binaries-r-version | tr -d '[:space:]' || true)
+            if [[ "$r_macos_binaries" != "$r_bioc_devel" ]]
+            then
+              macos_r="$r_release"
+              macos_bioc=$(Rscript -e "vm=BiocManager:::.version_map(); cat(as.character(vm[vm\$BiocStatus == 'release',]\$Bioc))")
+            fi
+          fi
+          echo "macos_r=$macos_r" >> $GITHUB_OUTPUT
+          echo "macos_bioc=$macos_bioc" >> $GITHUB_OUTPUT
 
           ## Docker
           # Only Dockerise for 'master' or 'RELEASE_*' branches
@@ -109,8 +135,7 @@ jobs:
       matrix:
         config:
           - { os: windows-latest, r: '${{ needs.versions.outputs.r }}', bioc: '${{ needs.versions.outputs.bioc }}'}
-          #- { os: macOS-latest, r: '${{ needs.versions.outputs.r }}', bioc: '${{ needs.versions.outputs.bioc }}'}
-          - { os: macOS-latest, r: '4.6', bioc: '3.24'} # pinned to Bioc release until CRAN publishes macOS binaries for R-devel (r-universe-org/help#750)
+          - { os: macOS-latest, r: '${{ needs.versions.outputs.macos_r }}', bioc: '${{ needs.versions.outputs.macos_bioc }}'}
           - { os: ubuntu-latest, r: '${{ needs.versions.outputs.r }}', bioc: '${{ needs.versions.outputs.bioc }}', image: 'bioconductor/bioconductor_docker:${{ needs.versions.outputs.bioc }}'}
 
     env:
