@@ -10,7 +10,7 @@ on:
 name: R-CMD-check.yml
 
 # least privilege for GITHUB_TOKEN; the gatekeeper job overrides this with
-# 'actions: read' (job-level permissions replace, not merge)
+# 'actions: write' (job-level permissions replace, not merge)
 permissions:
   contents: read
 
@@ -21,37 +21,37 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 jobs:
-  ## pre-job to determine if a job has been run for the same SHA (e.g. on a different branch)
+  ## the pull_request run is the check that every change passes before it is
+  ## merged to master. This pre-job cancels the push run of the same commit when
+  ## a pull_request run starts, so that the commit is not checked twice at once
   gatekeeper:
     runs-on: ubuntu-latest
-    outputs:
-      should_skip: ${{ steps.skip_check.outputs.should_skip }}
     permissions:
-      actions: read
+      actions: write
     steps:
-      - id: skip_check
-        name: Skip if this commit already has a successful run
+      - name: Cancel the push run of the same commit
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        # only pull_request runs may be skipped (push/schedule/dispatch always
-        # run), and only when a completed successful run of this workflow
-        # already covered the same commit (e.g. the push run of the PR branch);
-        # on API failure we fall open and run the workflow
+        # a push to a branch with an open pull request starts a push run and a
+        # pull_request run of the same commit. The pull_request run is the one
+        # kept: it checks the merge with master, the push run the branch alone.
+        # On API failure nothing is cancelled and both runs go on
         run: |
-          should_skip=false
-          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            n=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/R-CMD-check.yml/runs?head_sha=${PR_HEAD_SHA}&status=success" \
-                --jq '.total_count' 2>/dev/null || echo 0)
-            if [[ "${n}" =~ ^[0-9]+$ ]] && [[ "${n}" -gt 0 ]]; then
-              should_skip=true
+          ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/R-CMD-check.yml/runs?head_sha=${PR_HEAD_SHA}&event=push&per_page=100" \
+              --jq '.workflow_runs[] | select(.status != "completed") | .id' 2>/dev/null | grep -E '^[0-9]+$' || true)
+          for id in ${ids}; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/cancel" >/dev/null 2>&1; then
+              echo "Cancelled push run ${id} of this commit"
+            else
+              echo "::warning::Could not cancel push run ${id} of this commit"
             fi
-          fi
-          echo "should_skip=${should_skip}" >> "${GITHUB_OUTPUT}"
+          done
 
   versions:
     needs: gatekeeper
-    if: (github.event_name == 'schedule' && github.repository == 'mixOmics-org/mixOmics') || (github.event_name != 'schedule' && (needs.gatekeeper.outputs.should_skip == 'false') && !contains(github.event.head_commit.message, 'worksave') && !contains(github.event.head_commit.message, 'skip-ci'))
+    if: (github.event_name == 'schedule' && github.repository == 'mixOmics-org/mixOmics') || (github.event_name != 'schedule' && !contains(github.event.head_commit.message, 'worksave') && !contains(github.event.head_commit.message, 'skip-ci'))
     runs-on: ubuntu-latest
     outputs:
       r: ${{ steps.setup.outputs.r }}
@@ -124,7 +124,7 @@ jobs:
   R-CMD-check:
     needs: [gatekeeper, versions]
     ## run scheduled jobs only on main repo - do not run a duplicate job for merges etc. Do not run if commit messages include any of 'worksave' or 'skip-ci'
-    if: (github.event_name == 'schedule' && github.repository == 'mixOmics-org/mixOmics') || (github.event_name != 'schedule' && (needs.gatekeeper.outputs.should_skip == 'false') && !contains(github.event.head_commit.message, 'worksave') && !contains(github.event.head_commit.message, 'skip-ci'))
+    if: (github.event_name == 'schedule' && github.repository == 'mixOmics-org/mixOmics') || (github.event_name != 'schedule' && !contains(github.event.head_commit.message, 'worksave') && !contains(github.event.head_commit.message, 'skip-ci'))
     runs-on: ${{ matrix.config.os }}
     container: ${{ matrix.config.image }}
 
