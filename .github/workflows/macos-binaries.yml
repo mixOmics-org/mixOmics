@@ -1,0 +1,213 @@
+# Weekly probe for macOS binary packages on R-devel / Bioconductor devel.
+# When all compiled dependencies appear in the binary indexes, this workflow
+# updates .github/macos-binaries-r-version on a bot branch, runs R-CMD-check.yml
+# there, and opens a pull request if the macOS job passes.
+on:
+  schedule:
+    # Mondays 02:17 UTC (before the weekly R CMD check on Thursdays)
+    - cron: '17 2 * * 1'
+  pull_request:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/macos-binaries.yml' # runs the probe only, as a test
+  workflow_dispatch:
+
+name: macOS binaries
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  MARKER: .github/macos-binaries-r-version
+  CHECK_WORKFLOW: R-CMD-check.yml
+
+jobs:
+  probe:
+    name: Probe macOS binaries 🔍
+    if: github.event_name != 'schedule' || github.repository == 'mixOmics-org/mixOmics'
+    runs-on: macOS-latest
+    outputs:
+      propose: ${{ steps.probe.outputs.propose }}
+      r: ${{ steps.probe.outputs.r }}
+      pkg: ${{ steps.probe.outputs.pkg }}
+    steps:
+      - name: Check out repo ⬇️
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up R-devel ▶️
+        uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+        with:
+          r-version: devel
+
+      - name: Probe 🔍
+        id: probe
+        shell: Rscript {0}
+        run: |
+          options(repos = c(CRAN = "https://cloud.r-project.org"))
+          install.packages("BiocManager", type = "source")
+
+          marker <- Sys.getenv("MARKER")
+          desc <- read.dcf("DESCRIPTION", fields = c("Package", "Depends", "Imports", "LinkingTo", "Suggests"))
+          pkg <- unname(desc[1, "Package"])
+
+          vm <- BiocManager:::.version_map()
+          r_needed <- as.character(vm$R[vm$BiocStatus == "devel"])
+          r_here <- as.character(getRversion()[, 1:2])
+          ready <- FALSE
+
+          if (r_here != r_needed) {
+            note <- sprintf("Nothing to probe: Bioconductor devel needs R %s, R-devel is R %s.", r_needed, r_here)
+          } else if (identical(scan(marker, "", comment.char = "#", quiet = TRUE), r_needed)) {
+            note <- sprintf("Nothing to do: %s already names R %s.", marker, r_needed)
+          } else {
+            repos <- BiocManager::repositories(version = "devel")
+            src <- available.packages(repos = repos, type = "source")
+            bin <- suppressWarnings(available.packages(repos = repos, type = "binary"))
+
+            roots <- tools::package_dependencies(pkg, db = desc, which = "most")[[1]]
+            tree <- c(roots, unlist(tools::package_dependencies(roots, db = src, recursive = TRUE)))
+            tree <- setdiff(tree, rownames(installed.packages(priority = c("base", "recommended"))))
+            compiled <- intersect(tree, rownames(src)[src[, "NeedsCompilation"] %in% "yes"])
+
+            lacking <- sort(c(setdiff(compiled, rownames(bin)), setdiff(tree, rownames(src))))
+            ready <- length(lacking) == 0L
+            note <- if (ready) {
+              sprintf("Ready: macOS binary indexes for R %s list all %d compiled dependencies.", r_needed, length(compiled))
+            } else {
+              sprintf("Not ready for R %s: missing %d of %d: %s.", r_needed, length(lacking), length(compiled), toString(lacking))
+            }
+          }
+
+          writeLines(note)
+          cat(
+            sprintf("propose=%s\nr=%s\npkg=%s\n", tolower(ready), r_needed, pkg),
+            file = Sys.getenv("GITHUB_OUTPUT"),
+            append = TRUE
+          )
+
+  propose:
+    name: Check on a branch, then open the pull request 📬
+    needs: probe
+    if: github.event_name != 'pull_request' && needs.probe.outputs.propose == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    concurrency:
+      group: macos-binaries-propose-${{ needs.probe.outputs.r }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      checks: read
+    steps:
+      - name: Check on a branch, then open the pull request 📬
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          R_VERSION: ${{ needs.probe.outputs.r }}
+          PKG_NAME: ${{ needs.probe.outputs.pkg }}
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Stopped at: ${BASH_COMMAND}"' ERR
+
+          grep -qxE '[0-9]+\.[0-9]+' <<< "${R_VERSION}"
+          base=$(gh api 'repos/{owner}/{repo}' --jq '.default_branch')
+          branch="chore/bot/macos-binaries-r-${R_VERSION}"
+
+          open=$(gh pr list --head "${branch}" --state open --json number --jq '.[0].number // empty')
+          if [[ -n "${open}" ]]; then
+            echo "Pull request #${open} for R ${R_VERSION} is already open. Nothing to do."
+            exit 0
+          fi
+
+          # Only replace an existing branch if it has no commit of its own (an
+          # earlier run stopped before its commit), or still holds a single
+          # verified bot commit touching only MARKER; never overwrite manual
+          # changes. GitHub itself (web-flow) is the committer of a commit made
+          # through the API: one amended by hand has that person as committer
+          if gh api "repos/{owner}/{repo}/branches/${branch}" --silent 2>/dev/null; then
+            compare=$(gh api "repos/{owner}/{repo}/compare/${base}...${branch}")
+            bot_only=$(jq -r --arg m "${MARKER}" '
+              (.commits | length) == 0
+              or ((.commits | length) == 1
+                and .commits[0].author.login == "github-actions[bot]"
+                and .commits[0].committer.login == "web-flow"
+                and .commits[0].commit.verification.verified == true
+                and ([.files[].filename] == [$m]))
+            ' <<< "${compare}")
+            if [[ "${bot_only}" != "true" ]]; then
+              echo "::error::Branch ${branch} already exists with non-bot changes; leaving it untouched."
+              exit 1
+            fi
+            gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/${branch}" --silent
+          fi
+
+          # Read marker file from default branch and update its version line
+          file_json=$(gh api "repos/{owner}/{repo}/contents/${MARKER}?ref=${base}")
+          blob_sha=$(jq -r '.sha' <<< "${file_json}")
+          current=$(jq -r '.content' <<< "${file_json}" | base64 -d)
+          updated=$(sed -E "s/^[0-9]+\.[0-9]+[[:space:]]*$/${R_VERSION}/" <<< "${current}")
+          grep -qxF "${R_VERSION}" <<< "${updated}"
+
+          # Create branch from default branch and commit via REST API (auto-signed Verified)
+          head=$(gh api "repos/{owner}/{repo}/git/ref/heads/${base}" --jq '.object.sha')
+          gh api 'repos/{owner}/{repo}/git/refs' -f "ref=refs/heads/${branch}" -f "sha=${head}" --silent
+
+          signoff=$(gh api 'users/github-actions%5Bbot%5D' \
+            --jq '"\(.login) <\(.id)+\(.login)@users.noreply.github.com>"')
+          msg=$'chore(ci): check macOS against Bioconductor devel on R '"${R_VERSION}"$'\n\nThe macOS binary indexes of CRAN and Bioconductor devel for R '"${R_VERSION}"$' list every compiled dependency.\n\nSigned-off-by: '"${signoff}"
+          commit=$(gh api -X PUT "repos/{owner}/{repo}/contents/${MARKER}" \
+            -f branch="${branch}" \
+            -f sha="${blob_sha}" \
+            -f message="${msg}" \
+            -f content="$(printf '%s\n' "${updated}" | base64 -w 0)" \
+            --jq '.commit.sha')
+
+          # Dispatch R CMD check on the branch and wait for completion
+          dispatch=$(gh api -X POST "repos/{owner}/{repo}/actions/workflows/${CHECK_WORKFLOW}/dispatches" \
+            -f ref="${branch}" \
+            -F return_run_details=true)
+          run=$(jq -r '.workflow_run_id // empty' <<< "${dispatch}")
+          run_url=$(jq -r '.html_url // empty' <<< "${dispatch}")
+          [[ -n "${run}" ]]
+          gh run watch "${run}" --interval 60 > /dev/null
+
+          # Verify the macOS R-devel / Bioconductor devel job passed on this commit
+          macos=$(gh run view "${run}" --json headSha,jobs | jq -r --arg sha "${commit}" '
+            select(.headSha == $sha) | .jobs[]
+            | select((.name | ascii_downcase | startswith("macos")) and (.name | contains("r_devel - bioc_devel")))
+            | "\(.conclusion) \(.name)"')
+          if [[ "${macos}" != "success "* ]]; then
+            echo "::error::macOS R CMD check did not pass on ${commit} (${run_url}): ${macos:-no matching job}"
+            exit 1
+          fi
+
+          probe_url="${GITHUB_SERVER_URL}/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}"
+          cat > body.md <<EOF
+          ## What changes and why
+
+          Writing ${R_VERSION} into \`${MARKER}\` moves the macOS job of R CMD check from the Bioconductor release back to Bioconductor devel on R-devel. No package code changes.
+
+          Verified before opening this pull request:
+
+          - The macOS binary indexes of CRAN and Bioconductor devel for R ${R_VERSION} list every compiled dependency of ${PKG_NAME} ([probe](${probe_url})).
+          - Commit ${commit} passed the macOS job of [R CMD check](${run_url}) on R-devel and Bioconductor devel.
+
+          EOF
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/{owner}/{repo}/contents/.github/PULL_REQUEST_TEMPLATE.md?ref=${base}" \
+            | sed -n '/^## How it was checked/,$p' >> body.md || true
+
+          if ! pr_url=$(gh pr create --base "${base}" --head "${branch}" \
+            --title "Check macOS against Bioconductor devel on R ${R_VERSION}" \
+            --body-file body.md); then
+            echo "::error::macOS check passed (${run_url}), but opening the PR failed. Enable GitHub Actions PR creation or open it manually: ${GITHUB_SERVER_URL}/${GH_REPO}/compare/${base}...${branch}?expand=1"
+            exit 1
+          fi
+          echo "Opened ${pr_url}"
